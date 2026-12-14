@@ -15,7 +15,8 @@ from pathlib import Path
 import secrets
 import sqlite3
 import time
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
+from excel_exports import build_report
 from http.cookies import SimpleCookie
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
@@ -80,9 +81,11 @@ def rating_ids(survey):
 
 
 def validate_survey(survey):
-    if not isinstance(survey,dict) or set(survey)!={'groups','rubric','written'}:return 'Invalid survey format.'
+    if not isinstance(survey,dict) or not {'groups','rubric','written'}<=set(survey) or set(survey)-{'groups','rubric','written','branchDescriptions'}:
+        return 'Invalid survey format.'
     groups=survey['groups']
-    if not isinstance(groups,list) or len(groups)!=4:return 'The survey must retain its four categories.'
+    if not isinstance(groups,list) or not 1<=len(groups)<=8:
+        return 'Provide 1–8 competency categories.'
     ids=[]
     for group in groups:
         if not isinstance(group,dict) or set(group)!={'name','short','items'}:return 'Invalid category.'
@@ -103,10 +106,19 @@ def validate_survey(survey):
     for anchor in rubric:
         if not isinstance(anchor,list) or len(anchor)!=2 or any(not isinstance(t,str) or not 1<=len(t.strip())<=550 for t in anchor):return 'Each rating requires a label and explanation.'
     written=survey['written']
-    if not isinstance(written,dict) or set(written)!={'leadership','blindspot'}:return 'Both written prompts must be present.'
+    if not isinstance(written,dict) or set(written)-{'leadership','blindspot'} or (written and set(written)!={'leadership','blindspot'}):
+        return 'Written feedback must either be disabled or contain both original prompts.'
     for value in written.values():
         if not isinstance(value,dict) or set(value)!={'title','prompt'}:return 'Invalid written question.'
-        if not isinstance(value['title'],str) or not 1<=len(value['title'].strip())<=130 or not isinstance(value['prompt'],str) or not 1<=len(value['prompt'].strip())<=550:return 'Written prompts must include a title and question.'
+        if not isinstance(value['title'],str) or not 1<=len(value['title'].strip())<=130 or not isinstance(value['prompt'],str) or not 1<=len(value['prompt'].strip())<=550:
+            return 'Written prompts must include a title and question.'
+    overrides=survey.get('branchDescriptions',{})
+    if not isinstance(overrides,dict) or any(k not in ids for k in overrides):return 'Invalid service-specific rating override.'
+    for item_id,descriptions in overrides.items():
+        if not isinstance(descriptions,dict) or set(descriptions)!={'Army','Air Force'}:
+            return 'A branch-specific question must have both Army and Air Force descriptions.'
+        if any(not isinstance(t,str) or not 1<=len(t.strip())<=550 for t in descriptions.values()):
+            return 'Service-specific descriptions must be 1–550 characters.'
     return None
 
 
@@ -128,13 +140,41 @@ def get_submissions():
     return {rater:{'raterId':rater,'reviews':json.loads(data)['reviews'],'importedAt':at} for rater,data,at in rows}
 
 
+# Rank prefixes used only for separating peer assignments by service.
+# Unrecognized prefixes cannot be used for same-branch rounds.
+ARMY_RANKS={'PV1','PV2','PVT','PFC','SPC','CPL','SGT','SSG','SFC','MSG','1SG','SGM','CSM','SMA'}
+AIR_FORCE_RANKS={'AB','AMN','A1C','SRA','SSGT','TSGT','MSGT','SMSGT','CMSGT','CMSAF'}
+
+
+def student_branch(name):
+    rank=name.strip().split()[0].rstrip('.').upper() if name.strip() else ''
+    if rank in ARMY_RANKS:return 'Army'
+    if rank in AIR_FORCE_RANKS:return 'Air Force'
+    return 'Unclassified'
+
+
+def assignment_pool(config,rater):
+    roster=config['roster']
+    student=next((r for r in roster if r['id']==rater),None)
+    if not student:return []
+    if config.get('assignmentScope','all')!='branch':return roster
+    branch=student_branch(student['name'])
+    return [r for r in roster if student_branch(r['name'])==branch]
+
+
 def assigned(config,rater):
-    ids=[r['id'] for r in config['roster']]
+    pool=assignment_pool(config,rater)
+    ids=[r['id'] for r in pool]
     if rater not in ids:return []
     count=len(ids)-1 if config['reviewsPerStudent']=='all' else min(len(ids)-1,int(config['reviewsPerStudent']))
     if count==len(ids)-1:return [i for i in ids if i!=rater]
+    # Existing mixed-class assignments keep their original deterministic seed.
+    # Same-service mode shuffles within each branch and uses a branch-specific seed.
+    seed_text=config['id']
+    if config.get('assignmentScope','all')=='branch':
+        seed_text+=':'+student_branch(next(r['name'] for r in pool if r['id']==rater))
     seed=2166136261
-    for ch in config['id']:
+    for ch in seed_text:
         seed=((seed^ord(ch))*16777619)&0xFFFFFFFF
     for i in range(len(ids)-1,0,-1):
         seed=(seed*1664525+1013904223)&0xFFFFFFFF
@@ -178,10 +218,13 @@ def validate_reviews(config, rater, reviews, survey):
         if not isinstance(item,dict) or item.get('targetId') not in required or item['targetId'] in seen:return 'Invalid or duplicate peer review.'
         seen.add(item['targetId'])
         ratings=item.get('ratings')
-        if not isinstance(ratings,dict) or set(ratings)!=set(rating_ids(survey)):return 'All 14 questions must be answered for each peer.'
+        if not isinstance(ratings,dict) or set(ratings)!=set(rating_ids(survey)):return 'Every published rating question must be answered for each peer.'
         if any(not (type(v)==int and 1<=v<=5 or v=='NO') for v in ratings.values()):return 'Invalid rating value.'
-        for key in ('leadership','blindspot'):
-            if not isinstance(item.get(key,''),str) or len(item.get(key,''))>1500:return 'Invalid written response.'
+        if survey.get('written'):
+            for key in ('leadership','blindspot'):
+                if not isinstance(item.get(key,''),str) or len(item.get(key,''))>1500:return 'Invalid written response.'
+        elif any(key in item for key in ('leadership','blindspot')):
+            return 'This survey accepts ratings only. Written feedback has been removed.'
     return None
 
 
@@ -252,16 +295,45 @@ class Handler(BaseHTTPRequestHandler):
             c=get_config()
             codes=[{'name':r['name'],'id':r['id'],'code':access_code(c,r['id'])} for r in c['roster']] if c else []
             return self.send_json({'config':c,'received':get_submissions(),'codes':codes,'studentUrl':PUBLIC_URL+'/student','surveyVersion':get_survey()[0],'survey':get_survey()[1],'draft':get_draft(),'archives':archives_overview()})
+        if path=='/api/admin/survey/template/nadt':
+            if not self.need_admin():return
+            return self.send_json({'survey':DEFAULT_SURVEY})
         if path=='/api/admin/archives':
             if not self.need_admin():return
             return self.send_json({'archives':archives_overview()})
         if path=='/api/admin/archive':
             if not self.need_admin():return
-            from urllib.parse import parse_qs
             raw=parse_qs(urlparse(self.path).query).get('id',[''])[0]
             if not raw.isdigit():return self.fail('Invalid archive ID.',400)
             with conn() as db:row=db.execute('SELECT data FROM class_archives WHERE id=?',(int(raw),)).fetchone()
             return self.send_json({'archive':json.loads(row[0])}) if row else self.fail('Archive not found.',404)
+        if path=='/api/admin/export.xlsx':
+            if not self.need_admin():return
+            branch=parse_qs(urlparse(self.path).query).get('branch',[''])[0]
+            if branch not in ('Army','Air Force'):
+                return self.fail('Select Army or Air Force.',400)
+            config=get_config()
+            if not config:return self.fail('No class has been configured yet.',409)
+            roster=[r for r in config['roster'] if student_branch(r['name'])==branch]
+            if not roster:return self.fail('No '+branch+' students are on the roster.',404)
+            with conn() as db:
+                version=config.get('surveyVersion',get_survey(db)[0])
+                survey_row=db.execute('SELECT data FROM survey_versions WHERE version=?',(version,)).fetchone()
+                survey=json.loads(survey_row[0]) if survey_row else get_survey(db)[1]
+            expected={r['id']:len(assigned(config,r['id'])) for r in roster}
+            try:
+                payload=build_report(config,get_submissions(),survey,branch,expected)
+            except Exception:
+                # Do not leak evaluation content or exception details over HTTP.
+                print('Excel report generation failed for branch:',branch)
+                return self.fail('Could not prepare the workbook. Contact the instructor administrator.',500)
+            safe_title=''.join(ch if ch.isascii() and ch.isalnum() else '_' for ch in config['title'])[:42].strip('_') or 'Class'
+            filename='Wingman_'+('Air_Force' if branch=='Air Force' else 'Army')+'_'+safe_title+'.xlsx'
+            self.send_headers(200,'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',{
+                'Content-Disposition':f'attachment; filename="{filename}"',
+                'Content-Length':str(len(payload))})
+            self.wfile.write(payload)
+            return
         if path=='/api/admin/qr.svg':
             if not self.need_admin():return
             try:
@@ -303,7 +375,12 @@ class Handler(BaseHTTPRequestHandler):
                 if type(base)!=int or base!=v or not draft or draft['baseVersion']!=v:return self.fail('Draft is outdated or missing. Reload the editor.',409)
                 why=validate_survey(draft['survey'])
                 if why:return self.fail(why)
-                if db.execute('SELECT 1 FROM submissions LIMIT 1').fetchone():return self.fail('Publishing is locked because this class has submissions. Finish the class, export results and save a new roster before publishing this draft.',409)
+                if db.execute('SELECT 1 FROM submissions LIMIT 1').fetchone():return self.fail('Publishing is locked because this class has submissions. Archive the round before publishing the new survey.',409)
+                row=db.execute('SELECT data FROM class_info WHERE id=1').fetchone()
+                if row and draft['survey'].get('branchDescriptions'):
+                    names=[r['name'] for r in json.loads(row[0])['roster']]
+                    unknown=[name for name in names if student_branch(name)=='Unclassified']
+                    if unknown:return self.fail('Recognized Army or Air Force ranks are required for the two survey versions. Check roster: '+', '.join(unknown[:5]),409)
                 if draft['survey']==old:
                     db.execute('DELETE FROM survey_draft WHERE id=1')
                     return self.send_json({'ok':True,'version':v,'unchanged':True})
@@ -317,18 +394,31 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({'ok':True,'version':new_version,'unchanged':False})
         if path=='/api/admin/config':
             if not self.need_admin():return
-            title=body.get('title');names=body.get('names');count=body.get('reviewsPerStudent')
+            title=body.get('title');names=body.get('names');count=body.get('reviewsPerStudent');scope=body.get('assignmentScope','all')
             if not isinstance(title,str) or not 1<=len(title.strip())<=120 or not isinstance(names,list) or not 4<=len(names)<=25 or not all(isinstance(n,str) and 1<=len(n.strip())<=100 for n in names):return self.fail('Supply a class name and 4–25 student names.')
             normalized=[n.strip() for n in names]
             if len({n.casefold() for n in normalized})!=len(normalized):return self.fail('Student names must be unique.')
-            if count!='all' and (type(count)!=int or count not in (3,5,8)):return self.fail('Invalid assignment count.')
+            if count!='all' and (type(count)!=int or count not in (3,5,8,10)):return self.fail('Invalid assignment count.')
+            if scope not in ('all','branch'):return self.fail('Invalid peer assignment scope.')
+            active_survey=get_survey()[1]
+            if active_survey.get('branchDescriptions'):
+                unknown=[name for name in normalized if student_branch(name)=='Unclassified']
+                if unknown:return self.fail('Each student needs a recognized Army or Air Force rank for the service-specific survey. Check: '+', '.join(unknown[:5]))
+            if scope=='branch':
+                branches=[student_branch(name) for name in normalized]
+                if 'Unclassified' in branches:
+                    invalid=[name for name,branch in zip(normalized,branches) if branch=='Unclassified']
+                    return self.fail('Same-branch mode requires recognized Army/Air Force rank prefixes. Check: '+', '.join(invalid[:5]))
+                for branch in set(branches):
+                    if branches.count(branch)<2:
+                        return self.fail('Same-branch mode requires at least 2 students in each represented service. '+branch+' has only 1.')
             with conn() as db:
                 db.execute('BEGIN IMMEDIATE')
                 old_row=db.execute('SELECT data FROM class_info WHERE id=1').fetchone()
                 old=json.loads(old_row[0]) if old_row else None
-                unchanged=old and not body.get('forceNew',False) and [r['name'] for r in old['roster']]==normalized and old['reviewsPerStudent']==count
+                unchanged=old and not body.get('forceNew',False) and [r['name'] for r in old['roster']]==normalized and old['reviewsPerStudent']==count and old.get('assignmentScope','all')==scope
                 v,_=get_survey(db)
-                c={'type':'wingman-class-v1','version':1,'id':old['id'] if unchanged else secrets.token_hex(16),'title':title.strip(),'reviewsPerStudent':count,'surveyVersion':v,'roster':[{'id':f's{i+1}','name':name} for i,name in enumerate(normalized)]}
+                c={'type':'wingman-class-v1','version':1,'id':old['id'] if unchanged else secrets.token_hex(16),'title':title.strip(),'reviewsPerStudent':count,'assignmentScope':scope,'surveyVersion':v,'roster':[{'id':f's{i+1}','name':name} for i,name in enumerate(normalized)]}
                 if old and not unchanged:
                     rows=db.execute('SELECT rater_id,data,at FROM submissions').fetchall()
                     if rows:
@@ -362,7 +452,8 @@ class Handler(BaseHTTPRequestHandler):
                         return self.fail('The survey changed while you were reviewing. Refresh this page, sign in again, and complete the current version.',409)
                     why=validate_reviews(c,rater,body.get('reviews'),survey)
                     if why:return self.fail(why,400)
-                    record={'reviews':body['reviews'],'surveyVersion':v}
+                    clean_reviews=[{'targetId':review['targetId'],'ratings':review['ratings']} for review in body['reviews']] if not survey.get('written') else body['reviews']
+                    record={'reviews':clean_reviews,'surveyVersion':v}
                     db.execute('INSERT INTO submissions (class_id,rater_id,data) VALUES (?,?,?)',(c['id'],rater,json.dumps(record,ensure_ascii=False)))
             except sqlite3.IntegrityError:return self.fail('Your response has already been submitted.',409)
             return self.send_json({'ok':True,'reviewCount':len(body['reviews'])})
